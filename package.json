@@ -4,7 +4,7 @@
   "description": "",
   "main": "git-diff-stat.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "deploy": "cp git-diff-stat.js C:/Users/quent/.claude/claudediff/git-diff-stat.js"
   },
   "keywords": [],
   "author": "",

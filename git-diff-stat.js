@@ -8,11 +8,7 @@
  * deleted in response to the latest prompt, and prints a git-style stat block
  * broken down per function.
  *
- * Per-function breakdown uses Claude's own file-history snapshots
- * (~/.claude/file-history/<session>/<sha256(abs-path).slice(0,16)>@v<N>) as
- * the "before" state, web-tree-sitter for function ranges, and the `diff`
- * npm package for line-level diffs. When snapshots aren't available, falls
- * back to a file-level stat.
+ * The "before" text for each file is found via the transcript's own file-history-snapshot records: Claude Code logs one right after every user prompt, mapping each tracked file to the backup (~/.claude/file-history/<session>/<sha256(abs-path).slice(0,16)>@v<N>) that captures the file's content as of that prompt. Files first touched mid-turn are added by later isSnapshotUpdate records whose backup is taken before the first modification — so either way, the first mapping at or after the last user prompt is the file's pre-turn content. Diffing that against the file on disk yields exactly what this turn changed; web-tree-sitter then provides function ranges to bucket the changed lines. When no snapshot exists for a file, falls back to a file-level stat from the raw tool-call line counts.
  *
  * Manual run for testing:  node git-diff-stat.js <path-to-transcript.jsonl>
  */
@@ -97,7 +93,7 @@ async function getLanguage(wasm) {
   await ensureInit();
   if (langCache.has(wasm)) return langCache.get(wasm);
   const file = path.join(WASM_DIR, wasm);
-  if (!fs.existsSync(file)) return null;
+  if (!fs.existsSync(file)) return undefined;
   const lang = await Parser.Language.load(file);
   langCache.set(wasm, lang);
   return lang;
@@ -109,11 +105,11 @@ async function main() {
   if (!transcriptPath || !fs.existsSync(transcriptPath)) return;
   const sessionId = input.session_id || extractSessionId(transcriptPath);
 
-  const files = changesFrom(transcriptPath);
+  const { files, snap } = changesFrom(transcriptPath);
   if (files.length === 0) return;
 
   const entries = [];
-  for (const f of files) entries.push(...(await breakdown(f, sessionId)));
+  for (const f of files) entries.push(...(await breakdown(f, sessionId, snap)));
   if (entries.length === 0) return;
 
   entries.sort((a, b) => {
@@ -153,7 +149,7 @@ function lineCount(s) {
 }
 
 function isUserPrompt(obj) {
-  if (!obj || obj.type !== "user" || !obj.message) return false;
+  if (!obj || obj.isSidechain || obj.type !== "user" || !obj.message) return false;
   const content = obj.message.content;
   if (typeof content === "string") return true;
   if (Array.isArray(content)) {
@@ -201,6 +197,21 @@ function changesFrom(transcriptPath) {
     if (isUserPrompt(records[i])) { start = i; break; }
   }
 
+  // First backup mapping per file at or after the last user prompt = the file's content when the prompt was submitted (see header comment). Keyed by the sha256(abs-path) prefix of the backup filename.
+  const snap = { seen: false, byHash: new Map() };
+  for (let i = start; i < records.length; i++) {
+    const r = records[i];
+    if (!r || r.type !== "file-history-snapshot" || !r.snapshot) continue;
+    snap.seen = true;
+    const backups = r.snapshot.trackedFileBackups || {};
+    for (const key of Object.keys(backups)) {
+      const name = backups[key] && backups[key].backupFileName;
+      if (typeof name !== "string") continue;
+      const hash = name.split("@")[0];
+      if (!snap.byHash.has(hash)) snap.byHash.set(hash, name);
+    }
+  }
+
   const cwd = process.cwd();
   const abs = (p) => {
     if (p.startsWith("~/")) p = path.join(os.homedir(), p.slice(2));
@@ -208,10 +219,10 @@ function changesFrom(transcriptPath) {
   };
 
   const stats = new Map();
-  const at = (p) => {
+  const at = (p, op) => {
     const key = abs(p);
     if (!stats.has(key)) {
-      stats.set(key, { absPath: key, added: 0, removed: 0, edits: 0, deleted: false });
+      stats.set(key, { absPath: key, added: 0, removed: 0, firstOp: op, deleted: false });
     }
     return stats.get(key);
   };
@@ -223,31 +234,27 @@ function changesFrom(transcriptPath) {
     if (node.type === "tool_use" && node.input) {
       const inp = node.input;
       if (node.name === "Write" && typeof inp.file_path === "string") {
-        const e = at(inp.file_path);
+        const e = at(inp.file_path, "Write");
         e.added += lineCount(inp.content);
-        e.edits += 1;
         e.deleted = false;
       } else if (node.name === "Edit" && typeof inp.file_path === "string") {
-        const e = at(inp.file_path);
+        const e = at(inp.file_path, "Edit");
         e.removed += lineCount(inp.old_string);
         e.added += lineCount(inp.new_string);
-        e.edits += 1;
         e.deleted = false;
       } else if (node.name === "MultiEdit" && typeof inp.file_path === "string") {
-        const e = at(inp.file_path);
+        const e = at(inp.file_path, "Edit");
         for (const ed of inp.edits || []) {
           e.removed += lineCount(ed.old_string);
           e.added += lineCount(ed.new_string);
         }
-        e.edits += 1;
         e.deleted = false;
       } else if (node.name === "NotebookEdit" && typeof inp.notebook_path === "string") {
-        const e = at(inp.notebook_path);
+        const e = at(inp.notebook_path, "Edit");
         e.added += lineCount(inp.new_source);
-        e.edits += 1;
         e.deleted = false;
       } else if (node.name === "Bash" && typeof inp.command === "string") {
-        for (const tgt of rmTargetsFrom(inp.command)) at(tgt).deleted = true;
+        for (const tgt of rmTargetsFrom(inp.command)) at(tgt, "rm").deleted = true;
       }
     }
 
@@ -262,24 +269,23 @@ function changesFrom(transcriptPath) {
     if (!display || display.startsWith("..")) display = path.basename(e.absPath);
     out.push({ ...e, display });
   }
-  return out;
+  return { files: out, snap };
 }
 
 // --- snapshot lookup -------------------------------------------------------
 
-function listSnapshots(sessionId, absPath) {
-  if (!sessionId) return [];
-  const dir = path.join(os.homedir(), ".claude", "file-history", sessionId);
-  if (!fs.existsSync(dir)) return [];
-  const hash = crypto.createHash("sha256").update(absPath).digest("hex").slice(0, 16);
-  const prefix = hash + "@v";
-  const out = [];
-  for (const name of fs.readdirSync(dir)) {
-    if (!name.startsWith(prefix)) continue;
-    const v = parseInt(name.slice(prefix.length), 10);
-    if (Number.isFinite(v)) out.push({ version: v, path: path.join(dir, name) });
+// Pre-turn content of the file, or undefined when it can't be determined reliably.
+function readBeforeContent(f, sessionId, snap) {
+  if (!sessionId || !snap.seen) return undefined;
+  const hash = crypto.createHash("sha256").update(f.absPath).digest("hex").slice(0, 16);
+  const backupName = snap.byHash.get(hash);
+  if (!backupName) {
+    // Claude Code backs up any pre-existing file before its first modification, so a file with no backup mapping that a Write produced was created this turn. For edits with no mapping (snapshots pruned, or a subagent edit the parent transcript doesn't track) we can't know the base text.
+    return f.firstOp === "Write" ? "" : undefined;
   }
-  return out.sort((a, b) => a.version - b.version);
+  const backupPath = path.join(os.homedir(), ".claude", "file-history", sessionId, backupName);
+  if (!fs.existsSync(backupPath)) return undefined;
+  return fs.readFileSync(backupPath, "utf8");
 }
 
 // --- diff (line numbers) ---------------------------------------------------
@@ -369,9 +375,9 @@ function findFunctions(root, cfg) {
 
 async function parseFunctions(content, ext) {
   const cfg = LANG_CONFIG[ext];
-  if (!cfg) return null;
+  if (!cfg) return undefined;
   const lang = await getLanguage(cfg.wasm);
-  if (!lang) return null;
+  if (!lang) return undefined;
   const parser = await getParser();
   parser.setLanguage(lang);
   const tree = parser.parse(content);
@@ -396,11 +402,12 @@ function functionAt(funcs, lineNo) {
 
 // --- per-file breakdown ----------------------------------------------------
 
-async function breakdown(f, sessionId) {
+async function breakdown(f, sessionId, snap) {
   if (f.deleted) {
     return [{ file: f.display, fn: "", added: 0, removed: 0, deleted: true }];
   }
 
+  // Last resort: report the raw tool-call line counts at file level. These over-count when edits overlap, so only used when the real pre-turn content is unavailable.
   const fallback = () => [{
     file: f.display, fn: "",
     added: f.added, removed: f.removed, deleted: false,
@@ -408,48 +415,35 @@ async function breakdown(f, sessionId) {
 
   if (!fs.existsSync(f.absPath)) return fallback();
 
-  const snaps = listSnapshots(sessionId, f.absPath);
-  if (snaps.length === 0) return fallback();
-
-  const maxV = snaps[snaps.length - 1].version;
-  const minV = snaps[0].version;
-  const targetV = maxV - f.edits;
-
-  let beforeContent;
-  if (targetV >= minV) {
-    const snap = snaps.find((s) => s.version === targetV) || snaps[0];
-    beforeContent = fs.readFileSync(snap.path, "utf8");
-  } else if (minV > 1) {
-    // File was created this session.
-    beforeContent = "";
-  } else {
-    // Pre-prompt snapshot pruned — best effort.
-    beforeContent = fs.readFileSync(snaps[0].path, "utf8");
-  }
+  const beforeContent = readBeforeContent(f, sessionId, snap);
+  if (beforeContent === undefined) return fallback();
 
   const afterContent = fs.readFileSync(f.absPath, "utf8");
   const diff = diffLineNumbers(beforeContent, afterContent);
+  if (diff.added.length === 0 && diff.removed.length === 0) return [];
 
   const ext = path.extname(f.absPath).toLowerCase();
-  const beforeFns = beforeContent ? await parseFunctions(beforeContent, ext) : [];
+  const beforeFns = await parseFunctions(beforeContent, ext);
   const afterFns = await parseFunctions(afterContent, ext);
 
-  if (afterFns === null && beforeFns === null) return fallback();
+  if (beforeFns === undefined || afterFns === undefined) {
+    // Unsupported language — still report the accurate net line counts.
+    return [{ file: f.display, fn: "", added: diff.added.length, removed: diff.removed.length, deleted: false }];
+  }
 
   const buckets = new Map();
   const get = (fn) => {
     if (!buckets.has(fn)) buckets.set(fn, { added: 0, removed: 0 });
     return buckets.get(fn);
   };
-  for (const n of diff.added) get(functionAt(afterFns || [], n)).added += 1;
-  for (const n of diff.removed) get(functionAt(beforeFns || [], n)).removed += 1;
+  for (const n of diff.added) get(functionAt(afterFns, n)).added += 1;
+  for (const n of diff.removed) get(functionAt(beforeFns, n)).removed += 1;
 
   const out = [];
   for (const [fn, e] of buckets) {
-    if (e.added === 0 && e.removed === 0) continue;
     out.push({ file: f.display, fn, added: e.added, removed: e.removed, deleted: false });
   }
-  return out.length > 0 ? out : fallback();
+  return out;
 }
 
 // --- rendering -------------------------------------------------------------
